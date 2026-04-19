@@ -10,28 +10,71 @@ import 'models/library_models.dart';
 import 'services/library_storage.dart';
 import 'services/m3u_parser.dart';
 import 'services/remote_playlist_client.dart';
+import 'services/xtream_client.dart';
+
+/// Run the M3U parser on a background isolate. For 79k-entry Xtream dumps
+/// this keeps the UI responsive during import/refresh.
+List<PlaylistEntry> _parseOnIsolate(_ParseInput input) {
+  return M3uParser().parse(
+    sourceId: input.sourceId,
+    sourceName: input.sourceName,
+    raw: input.raw,
+    baseUri: input.baseUriString == null
+        ? null
+        : Uri.tryParse(input.baseUriString!),
+    defaultHttpHeaders: input.defaultHttpHeaders,
+  );
+}
+
+class _ParseInput {
+  const _ParseInput({
+    required this.sourceId,
+    required this.sourceName,
+    required this.raw,
+    required this.baseUriString,
+    required this.defaultHttpHeaders,
+  });
+  final String sourceId;
+  final String sourceName;
+  final String raw;
+  final String? baseUriString;
+  final Map<String, String> defaultHttpHeaders;
+}
 
 class LibraryController extends ChangeNotifier {
   LibraryController({
     required LibraryStorage storage,
-    M3uParser? parser,
     RemotePlaylistClient? remoteClient,
+    XtreamClient? xtreamClient,
   }) : _storage = storage,
-       _parser = parser ?? M3uParser(),
-       _remoteClient = remoteClient ?? RemotePlaylistClient();
+       _remoteClient = remoteClient ?? RemotePlaylistClient(),
+       _xtreamClient = xtreamClient ?? XtreamClient();
 
   final LibraryStorage _storage;
-  final M3uParser _parser;
   final RemotePlaylistClient _remoteClient;
+  final XtreamClient _xtreamClient;
 
   AppLibraryState _state = AppLibraryState.initial();
   final Map<String, List<PlaylistEntry>> _entriesBySource = {};
+  // Per-entry lowercase haystack, computed once at load. Keeps the search
+  // loop pointer-only and avoids lowercasing strings per keystroke.
+  final Map<String, List<String>> _haystackBySource = {};
 
   bool _initializing = true;
   bool _busy = false;
   String _query = '';
   StreamType? _activeType;
   String? _activeGroup;
+
+  Timer? _queryDebounce;
+
+  // Memoized derived collections. Invalidated by `_invalidateCaches`.
+  List<PlaylistEntry>? _allEntriesCache;
+  List<PlaylistEntry>? _visibleEntriesCache;
+  List<String>? _availableGroupsCache;
+  int? _liveCountCache;
+  int? _vodCountCache;
+  int? _seriesCountCache;
 
   int navigationIndex = 0;
 
@@ -46,42 +89,102 @@ class LibraryController extends ChangeNotifier {
   Set<String> get favoriteIds => _state.favoriteIds;
 
   List<PlaylistEntry> get allEntries {
-    return _entriesBySource.values.expand((items) => items).toList()
-      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return _allEntriesCache ??= () {
+      final out = <PlaylistEntry>[];
+      for (final list in _entriesBySource.values) {
+        out.addAll(list);
+      }
+      out.sort(
+        (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+      );
+      return out;
+    }();
   }
 
   List<PlaylistEntry> get visibleEntries {
-    final scoped = _sourceAndTypeScopedEntries();
-    final queried = _applyQuery(scoped);
-    final grouped = _applyGroupFilter(queried);
-    return grouped.toList()
-      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return _visibleEntriesCache ??= _computeVisibleEntries();
   }
 
   List<String> get availableGroups {
-    final queried = _applyQuery(_sourceAndTypeScopedEntries());
-    final groups = queried.map((entry) => entry.groupTitle).toSet().toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    return groups;
+    return _availableGroupsCache ??= () {
+      final seen = <String>{};
+      for (final entry in _sourceAndTypeScopedEntries()) {
+        seen.add(entry.groupTitle);
+      }
+      final out = seen.toList()
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+      return out;
+    }();
   }
 
   List<PlaylistEntry> get favoriteEntries {
     return allEntries
         .where((entry) => _state.favoriteIds.contains(entry.id))
-        .toList()
-      ..sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+        .toList(growable: false);
   }
 
   List<PlaylistEntry> get recentPlayableEntries {
     return _state.recents.map((item) => item.toPlaylistEntry()).toList();
   }
 
-  int get liveCount =>
-      allEntries.where((entry) => entry.streamType == StreamType.live).length;
-  int get vodCount =>
-      allEntries.where((entry) => entry.streamType == StreamType.vod).length;
-  int get seriesCount =>
-      allEntries.where((entry) => entry.streamType == StreamType.series).length;
+  int get liveCount => _liveCountCache ??= _countKind(StreamType.live);
+  int get vodCount => _vodCountCache ??= _countKind(StreamType.vod);
+  int get seriesCount => _seriesCountCache ??= _countKind(StreamType.series);
+
+  int _countKind(StreamType kind) {
+    var count = 0;
+    for (final list in _entriesBySource.values) {
+      for (final entry in list) {
+        if (entry.streamType == kind) count++;
+      }
+    }
+    return count;
+  }
+
+  void _invalidateCaches() {
+    _allEntriesCache = null;
+    _visibleEntriesCache = null;
+    _availableGroupsCache = null;
+    _liveCountCache = null;
+    _vodCountCache = null;
+    _seriesCountCache = null;
+  }
+
+  void _invalidateViewCaches() {
+    _visibleEntriesCache = null;
+    _availableGroupsCache = null;
+  }
+
+  List<PlaylistEntry> _computeVisibleEntries() {
+    final needle = _query.trim().toLowerCase();
+    final activeGroup = _activeGroup;
+    final activeType = _activeType;
+    final selectedSourceId = _state.selectedSourceId;
+
+    final out = <PlaylistEntry>[];
+
+    final sourceIds = selectedSourceId == null
+        ? _entriesBySource.keys
+        : [selectedSourceId].where(_entriesBySource.containsKey);
+
+    for (final sid in sourceIds) {
+      final entries = _entriesBySource[sid]!;
+      final haystacks = _haystackBySource[sid] ?? const <String>[];
+      for (var i = 0; i < entries.length; i++) {
+        final entry = entries[i];
+        if (activeType != null && entry.streamType != activeType) continue;
+        if (activeGroup != null && entry.groupTitle != activeGroup) continue;
+        if (needle.isNotEmpty) {
+          final hay = i < haystacks.length ? haystacks[i] : '';
+          if (!hay.contains(needle)) continue;
+        }
+        out.add(entry);
+      }
+    }
+
+    out.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return out;
+  }
 
   Future<void> initialize() async {
     _initializing = true;
@@ -105,10 +208,17 @@ class LibraryController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Debounced query setter — coalesces keystrokes so filtering only runs
+  /// after typing pauses. 200ms tracks well with natural typing cadence.
   void setQuery(String value) {
+    if (_query == value) return;
     _query = value;
-    _normalizeFilters();
-    notifyListeners();
+    _queryDebounce?.cancel();
+    _queryDebounce = Timer(const Duration(milliseconds: 200), () {
+      _invalidateViewCaches();
+      _normalizeFilters();
+      notifyListeners();
+    });
   }
 
   void selectSource(String? sourceId) {
@@ -117,18 +227,21 @@ class LibraryController extends ChangeNotifier {
       clearSelectedSourceId: sourceId == null,
     );
     unawaited(_persistState());
+    _invalidateViewCaches();
     _normalizeFilters();
     notifyListeners();
   }
 
   void setActiveType(StreamType? type) {
     _activeType = type;
+    _invalidateViewCaches();
     _normalizeFilters();
     notifyListeners();
   }
 
   void setActiveGroup(String? group) {
     _activeGroup = group;
+    _invalidateViewCaches();
     notifyListeners();
   }
 
@@ -139,6 +252,7 @@ class LibraryController extends ChangeNotifier {
     }
     _state = _state.copyWith(favoriteIds: next);
     unawaited(_persistState());
+    // favorites derive from state.favoriteIds — no entry-cache invalidation
     notifyListeners();
   }
 
@@ -194,6 +308,39 @@ class LibraryController extends ChangeNotifier {
         referer: referer,
         origin: origin,
       );
+
+      // Xtream fast path: panels often block /get.php (Cloudflare rule,
+      // UA filters, HTTP 884 sentinels) while keeping /player_api.php open.
+      // Detect the credentials in the URL and synthesize the M3U ourselves.
+      final xtream = tryParseXtreamUrl(trimmedUrl);
+      if (xtream != null) {
+        final result = await _xtreamClient.fetch(xtream);
+        final playlistName = _sanitizeName(
+          name?.trim(),
+          _guessNameFromUrl(xtream.host),
+        );
+        final source = PlaylistSource(
+          id: _newId('xtream'),
+          name: playlistName,
+          type: PlaylistSourceType.xtream,
+          location: trimmedUrl,
+          requestHeaders: sourceHeaders,
+          lastSyncedAt: DateTime.now(),
+        );
+        await _storage.writeSourceContent(source.id, result.m3u);
+        _state = _state.copyWith(
+          sources: [..._state.sources, source],
+          selectedSourceId: source.id,
+        );
+        await _persistState();
+        await _reloadSource(source);
+        final welcome = result.userMessage == null
+            ? ''
+            : ' (${result.userMessage})';
+        return 'Imported $playlistName — '
+            '${result.liveCount} live, ${result.vodCount} VOD$welcome.';
+      }
+
       final response = await _remoteClient.fetch(
         trimmedUrl,
         headers: sourceHeaders,
@@ -355,6 +502,8 @@ class LibraryController extends ChangeNotifier {
     _setBusy(true);
     try {
       _entriesBySource.remove(sourceId);
+      _haystackBySource.remove(sourceId);
+      _invalidateCaches();
       await _storage.deleteSourceContent(sourceId);
 
       final remainingSources = _state.sources
@@ -393,31 +542,13 @@ class LibraryController extends ChangeNotifier {
     return scoped;
   }
 
-  Iterable<PlaylistEntry> _applyQuery(Iterable<PlaylistEntry> entries) {
-    final needle = _query.trim().toLowerCase();
-    if (needle.isEmpty) {
-      return entries;
-    }
-
-    return entries.where((entry) {
-      final haystack = '${entry.name} ${entry.groupTitle} ${entry.sourceName}'
-          .toLowerCase();
-      return haystack.contains(needle);
-    });
-  }
-
-  Iterable<PlaylistEntry> _applyGroupFilter(Iterable<PlaylistEntry> entries) {
-    if (_activeGroup == null || _activeGroup!.isEmpty) {
-      return entries;
-    }
-    return entries.where((entry) => entry.groupTitle == _activeGroup);
-  }
-
   Future<void> _reloadAllSources() async {
     _entriesBySource.clear();
+    _haystackBySource.clear();
     for (final source in _state.sources) {
       await _reloadSource(source);
     }
+    _invalidateCaches();
     _normalizeFilters();
     notifyListeners();
   }
@@ -425,21 +556,39 @@ class LibraryController extends ChangeNotifier {
   Future<void> _reloadSource(PlaylistSource source) async {
     try {
       final raw = await _storage.readSourceContent(source);
-      final items = _parser.parse(
-        sourceId: source.id,
-        sourceName: source.name,
-        raw: raw,
-        baseUri: source.type == PlaylistSourceType.url
-            ? Uri.tryParse(source.location)
-            : null,
-        defaultHttpHeaders: source.requestHeaders,
+      final baseUri = switch (source.type) {
+        PlaylistSourceType.url || PlaylistSourceType.xtream =>
+          Uri.tryParse(source.location),
+        _ => null,
+      };
+
+      final items = await compute(
+        _parseOnIsolate,
+        _ParseInput(
+          sourceId: source.id,
+          sourceName: source.name,
+          raw: raw,
+          baseUriString: baseUri?.toString(),
+          defaultHttpHeaders: source.requestHeaders,
+        ),
       );
       _entriesBySource[source.id] = items;
+      _haystackBySource[source.id] = List<String>.generate(
+        items.length,
+        (i) {
+          final e = items[i];
+          return '${e.name} ${e.groupTitle} ${e.sourceName}'.toLowerCase();
+        },
+        growable: false,
+      );
+      _invalidateCaches();
       if (source.lastError != null) {
         await _replaceSource(source.copyWith(clearLastError: true));
       }
     } catch (error) {
       _entriesBySource[source.id] = const [];
+      _haystackBySource[source.id] = const [];
+      _invalidateCaches();
       await _replaceSource(
         source.copyWith(
           lastError: error.toString().replaceFirst('Bad state: ', ''),
@@ -477,7 +626,17 @@ class LibraryController extends ChangeNotifier {
         source.name,
       ),
       PlaylistSourceType.demo => _storage.loadDemoPlaylist(),
+      PlaylistSourceType.xtream => _fetchXtreamContent(source.location),
     };
+  }
+
+  Future<String> _fetchXtreamContent(String url) async {
+    final creds = tryParseXtreamUrl(url);
+    if (creds == null) {
+      throw StateError('Xtream credentials could not be parsed from $url.');
+    }
+    final result = await _xtreamClient.fetch(creds);
+    return result.m3u;
   }
 
   Future<String> _fetchRemoteContent(
@@ -535,5 +694,12 @@ class LibraryController extends ChangeNotifier {
   void _setBusy(bool value) {
     _busy = value;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _queryDebounce?.cancel();
+    _xtreamClient.dispose();
+    super.dispose();
   }
 }

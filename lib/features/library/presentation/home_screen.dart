@@ -124,45 +124,59 @@ class _HomeScreenState extends State<HomeScreen> {
     final selectedSource = controller.selectedSourceId == null
         ? null
         : controller.sourceById(controller.selectedSourceId!);
+    final entries = controller.visibleEntries;
 
     return RefreshIndicator(
       onRefresh: controller.refreshAllSources,
-      child: ListView(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-        children: [
-          _buildHeroCard(context, controller),
-          const SizedBox(height: 16),
-          _buildSourceSelector(context, controller),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _searchController,
-            onChanged: controller.setQuery,
-            decoration: const InputDecoration(
-              prefixIcon: Icon(Icons.search_rounded),
-              hintText: 'Search channels, movies, series, or groups',
+      child: CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            sliver: SliverList(
+              delegate: SliverChildListDelegate.fixed([
+                _buildHeroCard(context, controller),
+                const SizedBox(height: 16),
+                _buildSourceSelector(context, controller),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: _searchController,
+                  onChanged: controller.setQuery,
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.search_rounded),
+                    hintText: 'Search channels, movies, series, or groups',
+                  ),
+                ),
+                const SizedBox(height: 12),
+                _buildTypeChips(controller),
+                if (controller.availableGroups.isNotEmpty) ...[
+                  const SizedBox(height: 12),
+                  _buildGroupControl(context, controller),
+                ],
+                if (selectedSource?.lastError != null) ...[
+                  const SizedBox(height: 12),
+                  _buildErrorBanner(selectedSource!.lastError!),
+                ],
+                const SizedBox(height: 16),
+                if (entries.isEmpty)
+                  _buildEmptyState(
+                    title: 'No streams match these filters',
+                    description:
+                        'Try another source, clear the search, or load the built-in demo playlist.',
+                  ),
+              ]),
             ),
           ),
-          const SizedBox(height: 12),
-          _buildTypeChips(controller),
-          if (controller.availableGroups.isNotEmpty) ...[
-            const SizedBox(height: 12),
-            _buildGroupChips(controller),
-          ],
-          if (selectedSource?.lastError != null) ...[
-            const SizedBox(height: 12),
-            _buildErrorBanner(selectedSource!.lastError!),
-          ],
-          const SizedBox(height: 16),
-          if (controller.visibleEntries.isEmpty)
-            _buildEmptyState(
-              title: 'No streams match these filters',
-              description:
-                  'Try another source, clear the search, or load the built-in demo playlist.',
-            )
-          else
-            ..._buildEntryCards(
-              context: context,
-              entries: controller.visibleEntries,
+          if (entries.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 120),
+              sliver: SliverList.builder(
+                itemCount: entries.length,
+                itemBuilder: (context, index) => _buildEntryCard(
+                  context: context,
+                  entries: entries,
+                  index: index,
+                ),
+              ),
             ),
         ],
       ),
@@ -244,8 +258,7 @@ class _HomeScreenState extends State<HomeScreen> {
       children: [
         Expanded(
           child: DropdownButtonFormField<String?>(
-            // ignore: deprecated_member_use
-            value: controller.selectedSourceId,
+            initialValue: controller.selectedSourceId,
             decoration: const InputDecoration(
               prefixIcon: Icon(Icons.folder_open_rounded),
               hintText: 'Choose a playlist source',
@@ -303,7 +316,29 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildGroupChips(LibraryController controller) {
+  Widget _buildGroupControl(
+    BuildContext context,
+    LibraryController controller,
+  ) {
+    final groups = controller.availableGroups;
+    // Rendering 1,500 chips is both ugly and slow — switch to a searchable
+    // sheet once the list is too long to comfortably scroll as chips.
+    if (groups.length > 24) {
+      final active = controller.activeGroup;
+      return Align(
+        alignment: Alignment.centerLeft,
+        child: InputChip(
+          avatar: const Icon(Icons.filter_alt_outlined, size: 18),
+          label: Text(active ?? 'Browse ${groups.length} groups'),
+          onPressed: () => _showGroupPickerSheet(context, controller),
+          onDeleted: active == null
+              ? null
+              : () => controller.setActiveGroup(null),
+          deleteIcon: active == null ? null : const Icon(Icons.close, size: 18),
+        ),
+      );
+    }
+
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       child: Row(
@@ -314,7 +349,7 @@ class _HomeScreenState extends State<HomeScreen> {
             onSelected: (_) => controller.setActiveGroup(null),
           ),
           const SizedBox(width: 8),
-          ...controller.availableGroups.map(
+          ...groups.map(
             (group) => Padding(
               padding: const EdgeInsets.only(right: 8),
               child: ChoiceChip(
@@ -329,24 +364,119 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _showGroupPickerSheet(
+    BuildContext context,
+    LibraryController controller,
+  ) {
+    final groups = controller.availableGroups;
+    final filterController = TextEditingController();
+    return showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (sheetContext, setSheetState) {
+            final needle = filterController.text.trim().toLowerCase();
+            final filtered = needle.isEmpty
+                ? groups
+                : groups
+                      .where((g) => g.toLowerCase().contains(needle))
+                      .toList(growable: false);
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.75,
+              maxChildSize: 0.95,
+              minChildSize: 0.4,
+              builder: (_, scrollController) {
+                return Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
+                  child: Column(
+                    children: [
+                      Container(
+                        width: 48,
+                        height: 5,
+                        decoration: BoxDecoration(
+                          color: Theme.of(context).colorScheme.outline,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+                      TextField(
+                        controller: filterController,
+                        autofocus: false,
+                        onChanged: (_) => setSheetState(() {}),
+                        decoration: const InputDecoration(
+                          prefixIcon: Icon(Icons.search_rounded),
+                          hintText: 'Filter groups',
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      Expanded(
+                        child: ListView.builder(
+                          controller: scrollController,
+                          itemCount: filtered.length + 1,
+                          itemBuilder: (_, index) {
+                            if (index == 0) {
+                              return ListTile(
+                                leading: const Icon(Icons.all_inclusive),
+                                title: const Text('All groups'),
+                                selected: controller.activeGroup == null,
+                                onTap: () {
+                                  controller.setActiveGroup(null);
+                                  Navigator.of(sheetContext).pop();
+                                },
+                              );
+                            }
+                            final group = filtered[index - 1];
+                            return ListTile(
+                              title: Text(group),
+                              selected: controller.activeGroup == group,
+                              trailing: controller.activeGroup == group
+                                  ? const Icon(Icons.check_rounded)
+                                  : null,
+                              onTap: () {
+                                controller.setActiveGroup(group);
+                                Navigator.of(sheetContext).pop();
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+
   Widget _buildErrorBanner(String message) {
-    return Card(
-      color: const Color(0xFFFFEEE8),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Row(
-          children: [
-            const Icon(Icons.warning_amber_rounded, color: Color(0xFFB3261E)),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Text(
-                message,
-                style: const TextStyle(color: Color(0xFF7A1E15)),
-              ),
+    return Builder(
+      builder: (context) {
+        final scheme = Theme.of(context).colorScheme;
+        return Card(
+          color: scheme.errorContainer,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Icon(Icons.warning_amber_rounded, color: scheme.error),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    message,
+                    style: TextStyle(color: scheme.onErrorContainer),
+                  ),
+                ),
+              ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 
@@ -358,64 +488,96 @@ class _HomeScreenState extends State<HomeScreen> {
     required String emptyDescription,
     required List<PlaylistEntry> entries,
   }) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-      children: [
-        _buildSectionIntro(title: title, description: description),
-        const SizedBox(height: 16),
-        if (entries.isEmpty)
-          _buildEmptyState(title: emptyTitle, description: emptyDescription)
-        else
-          ..._buildEntryCards(context: context, entries: entries),
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          sliver: SliverList(
+            delegate: SliverChildListDelegate.fixed([
+              _buildSectionIntro(title: title, description: description),
+              const SizedBox(height: 16),
+              if (entries.isEmpty)
+                _buildEmptyState(
+                  title: emptyTitle,
+                  description: emptyDescription,
+                ),
+            ]),
+          ),
+        ),
+        if (entries.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 120),
+            sliver: SliverList.builder(
+              itemCount: entries.length,
+              itemBuilder: (context, index) => _buildEntryCard(
+                context: context,
+                entries: entries,
+                index: index,
+              ),
+            ),
+          ),
       ],
     );
   }
 
   Widget _buildRecentTab(BuildContext context, LibraryController controller) {
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 120),
-      children: [
-        _buildSectionIntro(
-          title: 'Recent playback',
-          description:
-              'Jump back into the channels and VOD items you opened most recently.',
+    final recents = controller.recents;
+    return CustomScrollView(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+          sliver: SliverList(
+            delegate: SliverChildListDelegate.fixed([
+              _buildSectionIntro(
+                title: 'Recent playback',
+                description:
+                    'Jump back into the channels and VOD items you opened most recently.',
+              ),
+              const SizedBox(height: 16),
+              if (recents.isEmpty)
+                _buildEmptyState(
+                  title: 'Nothing watched yet',
+                  description:
+                      'Open any stream and Playable will keep it here for quick return.',
+                ),
+            ]),
+          ),
         ),
-        const SizedBox(height: 16),
-        if (controller.recents.isEmpty)
-          _buildEmptyState(
-            title: 'Nothing watched yet',
-            description:
-                'Open any stream and Playable will keep it here for quick return.',
-          )
-        else
-          ...controller.recents.asMap().entries.map((entry) {
-            final item = entry.value;
-            return Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Card(
-                child: ListTile(
-                  contentPadding: const EdgeInsets.all(16),
-                  leading: _StreamAvatar(
-                    title: item.name,
-                    logoUrl: item.logoUrl,
-                  ),
-                  title: Text(item.name),
-                  subtitle: Text(
-                    '${item.sourceName} • ${item.groupTitle} • ${DateFormat.MMMd().add_jm().format(item.playedAt.toLocal())}',
-                  ),
-                  trailing: const Icon(Icons.play_circle_fill_rounded),
-                  onTap: () => Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (_) => PlayerScreen(
-                        queue: controller.recentPlayableEntries,
-                        initialIndex: entry.key,
+        if (recents.isNotEmpty)
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 120),
+            sliver: SliverList.builder(
+              itemCount: recents.length,
+              itemBuilder: (_, index) {
+                final item = recents[index];
+                return Padding(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  child: Card(
+                    child: ListTile(
+                      contentPadding: const EdgeInsets.all(16),
+                      leading: _StreamAvatar(
+                        title: item.name,
+                        logoUrl: item.logoUrl,
+                      ),
+                      title: Text(item.name),
+                      subtitle: Text(
+                        '${item.sourceName} • ${item.groupTitle} • ${DateFormat.MMMd().add_jm().format(item.playedAt.toLocal())}',
+                      ),
+                      trailing: const Icon(Icons.play_circle_fill_rounded),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute(
+                          builder: (_) => PlayerScreen(
+                            queue: controller.recentPlayableEntries,
+                            initialIndex: index,
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ),
-            );
-          }),
+                );
+              },
+            ),
+          ),
       ],
     );
   }
@@ -496,7 +658,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         const SizedBox(height: 10),
                         Text(
                           source.lastError!,
-                          style: const TextStyle(color: Color(0xFFB3261E)),
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.error,
+                          ),
                         ),
                       ],
                       const SizedBox(height: 14),
@@ -582,54 +746,54 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  List<Widget> _buildEntryCards({
+  Widget _buildEntryCard({
     required BuildContext context,
     required List<PlaylistEntry> entries,
+    required int index,
   }) {
     final controller = context.read<LibraryController>();
-    return entries.asMap().entries.map((entry) {
-      final item = entry.value;
-      return Padding(
-        padding: const EdgeInsets.only(bottom: 12),
-        child: Card(
-          child: ListTile(
-            contentPadding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
-            leading: _StreamAvatar(title: item.name, logoUrl: item.logoUrl),
-            title: Text(item.name),
-            subtitle: Padding(
-              padding: const EdgeInsets.only(top: 6),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 6,
-                children: [
-                  _MetaTag(label: item.streamType.label),
-                  _MetaTag(label: item.groupTitle),
-                  _MetaTag(label: item.sourceName),
-                  if (item.subtitleUrls.isNotEmpty)
-                    const _MetaTag(label: 'Subtitles'),
-                  if (item.hasCatchup) const _MetaTag(label: 'Catch-up'),
-                ],
-              ),
+    final item = entries[index];
+    final isFavorite = controller.isFavorite(item.id);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Card(
+        child: ListTile(
+          contentPadding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
+          leading: _StreamAvatar(title: item.name, logoUrl: item.logoUrl),
+          title: Text(item.name),
+          subtitle: Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                _MetaTag(label: item.streamType.label),
+                _MetaTag(label: item.groupTitle),
+                _MetaTag(label: item.sourceName),
+                if (item.subtitleUrls.isNotEmpty)
+                  const _MetaTag(label: 'Subtitles'),
+                if (item.hasCatchup) const _MetaTag(label: 'Catch-up'),
+              ],
             ),
-            trailing: IconButton(
-              onPressed: () => controller.toggleFavorite(item),
-              icon: Icon(
-                controller.isFavorite(item.id)
-                    ? Icons.favorite_rounded
-                    : Icons.favorite_outline_rounded,
-                color: controller.isFavorite(item.id) ? Colors.redAccent : null,
-              ),
+          ),
+          trailing: IconButton(
+            onPressed: () => controller.toggleFavorite(item),
+            icon: Icon(
+              isFavorite
+                  ? Icons.favorite_rounded
+                  : Icons.favorite_outline_rounded,
+              color: isFavorite ? Colors.redAccent : null,
             ),
-            onTap: () => Navigator.of(context).push(
-              MaterialPageRoute(
-                builder: (_) =>
-                    PlayerScreen(queue: entries, initialIndex: entry.key),
-              ),
+          ),
+          onTap: () => Navigator.of(context).push(
+            MaterialPageRoute(
+              builder: (_) =>
+                  PlayerScreen(queue: entries, initialIndex: index),
             ),
           ),
         ),
-      );
-    }).toList();
+      ),
+    );
   }
 
   Future<void> _showAddSourceSheet(BuildContext context) {
@@ -661,7 +825,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   width: 48,
                   height: 5,
                   decoration: BoxDecoration(
-                    color: Colors.black12,
+                    color: Theme.of(sheetContext).colorScheme.outline,
                     borderRadius: BorderRadius.circular(999),
                   ),
                 ),
@@ -837,14 +1001,23 @@ class _MetaTag extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: const Color(0xFFEFF4F9),
+        color: isDark
+            ? theme.colorScheme.surfaceContainerHighest
+            : const Color(0xFFEFF4F9),
         borderRadius: BorderRadius.circular(999),
       ),
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-        child: Text(label, style: Theme.of(context).textTheme.labelSmall),
+        child: Text(
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
       ),
     );
   }

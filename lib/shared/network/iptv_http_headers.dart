@@ -1,6 +1,8 @@
-const playableDefaultUserAgent =
-    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-    '(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
+// Most IPTV panels allow-list well-known streaming clients (VLC, Lavf, Kodi)
+// but Cloudflare/WAF in front of the panels routinely block generic browser
+// UAs. Default to a VLC UA — matches what the C++ player uses and what these
+// services expect from legitimate IPTV apps.
+const playableDefaultUserAgent = 'VLC/3.0.20 LibVLC/3.0.20';
 
 Map<String, String> sanitizeIptvHeaderOverrides(Map<String, String> headers) {
   final sanitized = <String, String>{};

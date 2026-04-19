@@ -3,12 +3,14 @@ import 'dart:convert';
 enum PlaylistSourceType {
   url,
   file,
-  demo;
+  demo,
+  xtream;
 
   String get label => switch (this) {
     PlaylistSourceType.url => 'Remote URL',
     PlaylistSourceType.file => 'Local file',
     PlaylistSourceType.demo => 'Demo',
+    PlaylistSourceType.xtream => 'Xtream panel',
   };
 }
 

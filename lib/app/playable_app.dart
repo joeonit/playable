@@ -17,6 +17,8 @@ class PlayableApp extends StatelessWidget {
         title: 'Playable',
         debugShowCheckedModeBanner: false,
         theme: PlayableTheme.light(),
+        darkTheme: PlayableTheme.dark(),
+        themeMode: ThemeMode.dark,
         home: const HomeScreen(),
       ),
     );
